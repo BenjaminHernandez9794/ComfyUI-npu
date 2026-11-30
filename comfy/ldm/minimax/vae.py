@@ -765,53 +765,49 @@ class MiniMaxH3VideoVAE(nn.Module):
         return torch.cat(result_rows, dim=-2)
 
     def _decode_tile_row(self, z_row, x_idx, x_len):
-        # a few tiles per decoder call (~7%); each extra tile holds ~100 MB of activations
-        free = comfy.model_management.get_free_memory(z_row.device)
-        batch = int(max(1, min(4, free // (128 * 2**20 * z_row.shape[0]))))
-        slices = [z_row[..., j_pos // self.vae_ratio:(j_pos + j_len) // self.vae_ratio] for j_pos, j_len in zip(x_idx, x_len)]
-        for k in range(0, len(slices), batch):
-            group = slices[k:k + batch]
-            yield from self._decode_pixels(torch.cat(group)).chunk(len(group))
+        # The reference 0.32 decoder processes one spatial tile at a time. Keep the decoder batch
+        # shape identical; batching tiles can select different NPU kernels (16px grid residue).
+        for j_pos, j_len in zip(x_idx, x_len):
+            zj = j_pos // self.vae_ratio
+            zw = j_len // self.vae_ratio
+            yield self._decode_pixels(z_row[..., zj:zj + zw])
 
     def tiled_decode(self, z, frames=slice(None)):
         height, width = z.shape[-2] * self.vae_ratio, z.shape[-1] * self.vae_ratio
         y_idx, y_len, y_overlap = self.split_tiles(height)
         x_idx, x_len, x_overlap = self.split_tiles(width)
 
-        # Blended tiles are written straight into a pre-allocated canvas. Tiles blend against
-        # their neighbours as already blended, so seams stay continuous where overlaps cross.
+        # Reference-compatible compositing: keep raw row tails and raw horizontal
+        # tails, then crossfade each tile against the untouched neighbour.
         canvas = None
-        strip = None
+        row_tails = []
         out_y = 0
         for i, (i_pos, i_len) in enumerate(zip(y_idx, y_len)):
             zi, zl = i_pos // self.vae_ratio, i_len // self.vae_ratio
             tiles = self._decode_tile_row(z[..., zi:zi + zl, :], x_idx, x_len)
-            new_strip = None
+            new_tails = []
             left_tail = None
             out_x = 0
-            # enumerate would retain the previous tile while the next batch decodes.
-            for j in range(len(x_idx)):
+            for j, (j_pos, j_len) in enumerate(zip(x_idx, x_len)):
                 tile = next(tiles)[:, :, frames]
+                if i < len(y_idx) - 1:
+                    new_tails.append(tile[..., -y_overlap[i]:, :].clone())
+                next_left_tail = tile[..., :, -x_overlap[j]:].clone() if j < len(x_idx) - 1 else None
                 if i > 0:
-                    tile = self.blend(strip[..., :, x_idx[j]:x_idx[j] + x_len[j]], tile, y_overlap[i - 1], dim=-2)
+                    tile = self.blend(row_tails[j], tile, y_overlap[i - 1], dim=-2)
                 if j > 0:
                     tile = self.blend(left_tail, tile, x_overlap[j - 1], dim=-1)
-                left_tail = tile[..., :, -x_overlap[j]:].clone() if j < len(x_idx) - 1 else None
+                left_tail = next_left_tail
+                if i < len(y_idx) - 1:
+                    tile = tile[..., :-y_overlap[i], :]
                 if j < len(x_idx) - 1:
                     tile = tile[..., :, :-x_overlap[j]]
                 if canvas is None:
                     canvas = torch.empty(*tile.shape[:-2], height, width, dtype=tile.dtype, device=tile.device)
-                if i < len(y_idx) - 1:
-                    if new_strip is None:
-                        new_strip = torch.empty(*tile.shape[:-2], y_overlap[i], width, dtype=tile.dtype, device=tile.device)
-                    new_strip[..., :, out_x:out_x + tile.shape[-1]] = tile[..., -y_overlap[i]:, :]
-                    tile = tile[..., :-y_overlap[i], :]
                 canvas[..., out_y:out_y + tile.shape[-2], out_x:out_x + tile.shape[-1]].copy_(tile)
-                tile_height = tile.shape[-2]
                 out_x += tile.shape[-1]
-                del tile
-            strip = new_strip
-            out_y += tile_height
+            row_tails = new_tails
+            out_y += tile.shape[-2]
         return canvas
 
     # temporal chunking
