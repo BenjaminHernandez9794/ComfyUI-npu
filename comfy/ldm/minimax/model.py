@@ -207,6 +207,10 @@ class Attention(nn.Module):
         k = k.transpose(0, 1).unsqueeze(0)
         v = v.transpose(0, 1).unsqueeze(0)
         sp_context = transformer_options.get("sequence_parallel_context")
+        if sp_context is not None and tiling:
+            # seamless tiling builds its torus layout over the whole packed sequence; a per-rank slice
+            # would no longer match it, so every rank runs the full sequence (same result, no speed-up)
+            sp_context = None
         if sp_context is not None:
             q = q.contiguous()
             k, v = sp_context["coordinator"].exchange(
